@@ -40,7 +40,7 @@ jobs:
           compression-level: 0
           retention-days: 7
   infrastructure:
-    if: ${{ inputs.deploy }}
+    if: ${{ success() && inputs.deploy && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' }}
     needs: ci
     runs-on: ubuntu-latest
     environment: Training
@@ -77,7 +77,8 @@ jobs:
           name: DeploymentMetadata
           path: Metadata
           if-no-files-found: error
-  cd:
+  web:
+    if: ${{ success() && inputs.deploy && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' }}
     needs: infrastructure
     runs-on: ubuntu-latest
     environment: Training
@@ -102,11 +103,105 @@ jobs:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-      - name: Promote tested image, deploy ChatApi then Web, verify live model
+      - name: Deploy Web and wait for liveness
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          foreach ($phase in 'PublishImage', 'DeployChat', 'DeployWeb', 'Verify') {
+          $PSNativeCommandUseErrorActionPreference = $true
+          $course = "$PWD/Course"
+          $metadata = "$PWD/Metadata"
+          $foundation = Get-Content "$metadata/foundation.json" -Raw | ConvertFrom-Json
+          $manifest = Get-Content "$course/manifest.json" -Raw | ConvertFrom-Json
+          $zip = "$course/Website/Web.zip"
+          if ($manifest.sourceVersion -ne "$env:GITHUB_SHA") { throw 'Wrong source revision.' }
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne $manifest.webZipSha256) {
+            throw 'Web package mismatch.'
+          }
+          az webapp config appsettings set --resource-group $env:AZURE_RESOURCE_GROUP --name $foundation.webAppName.value --settings ShopChat__Enabled=false -o none
+          az webapp deploy --resource-group $env:AZURE_RESOURCE_GROUP --name $foundation.webAppName.value --src-path $zip --type zip --clean true --restart true
+          Write-Host "Web URL: $($foundation.webAppUrl.value)"
+
+          $healthUrl = "$($foundation.webAppUrl.value.TrimEnd([char]'/'))/health/live"
+          $ready = $false
+          for ($attempt = 1; $attempt -le 12; $attempt++) {
+            try {
+              $response = Invoke-WebRequest -Uri $healthUrl -Method Get -TimeoutSec 30 -SkipHttpErrorCheck
+              $statusCode = [int]$response.StatusCode
+              if ($statusCode -eq 200) {
+                $ready = $true
+                break
+              }
+              if ($statusCode -notin @(404, 502, 503)) {
+                throw "Health check returned HTTP $statusCode."
+              }
+              Write-Host "Health check attempt $attempt/12 returned startup HTTP $statusCode."
+            } catch {
+              $exception = $_.Exception
+              $isTimeout = $false
+              while ($null -ne $exception) {
+                if (
+                  $exception -is [System.TimeoutException] -or
+                  $exception -is [System.Threading.Tasks.TaskCanceledException] -or
+                  ($exception -is [System.Net.WebException] -and $exception.Status -eq [System.Net.WebExceptionStatus]::Timeout)
+                ) {
+                  $isTimeout = $true
+                  break
+                }
+                $exception = $exception.InnerException
+              }
+              if (-not $isTimeout) {
+                throw
+              }
+              Write-Warning "Health check attempt $attempt/12 timed out: $($_.Exception.Message)"
+            }
+            if ($attempt -lt 12) {
+              Start-Sleep -Seconds 10
+            }
+          }
+          if (-not $ready) {
+            throw 'Web liveness endpoint did not return HTTP 200 within 12 attempts.'
+          }
+
+  chat:
+    if: ${{ success() && inputs.deploy && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' }}
+    needs: web
+    runs-on: ubuntu-latest
+    environment: Training-Chat
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+      AZURE_LOCATION: ${{ vars.AZURE_LOCATION }}
+      CHAT_API_CLIENT_ID: ${{ vars.CHAT_API_CLIENT_ID }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: Course
+          path: Course
+      - uses: actions/download-artifact@v8
+        with:
+          name: DeploymentMetadata
+          path: Metadata
+      - uses: azure/login@v3
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Promote tested image, deploy ChatApi, configure Web, verify
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          foreach ($phase in 'PublishImage', 'DeployChat', 'ConfigureWeb', 'Verify') {
             & ./Course/Scripts/Deploy-Course.ps1 -Phase $phase -ArtifactRoot "$PWD/Course" -MetadataRoot "$PWD/Metadata"
           }
+      - name: Disable chat after deployment failure
+        if: ${{ failure() }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $foundation = Get-Content "$PWD/Metadata/foundation.json" -Raw | ConvertFrom-Json
+          az webapp config appsettings set --resource-group $env:AZURE_RESOURCE_GROUP --name $foundation.webAppName.value --settings ShopChat__Enabled=false -o none
 
